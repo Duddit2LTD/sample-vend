@@ -1,0 +1,221 @@
+trigger: none
+
+parameters:
+- name: workload
+  type: string
+  displayName: "Name of the workload - lowercase no spaces"
+- name: archetype
+  type: string
+  displayName: "Archetype of the workload"
+  values:
+  - Corp
+  - Online
+  - Sandbox  
+- name: adoProject
+  type: string
+  displayName: "Target Project"
+- name: adoRepo
+  displayName: "Target Repo  -lowercase no spaces"
+  default: "platform"
+- name: environments
+  type: string
+  displayName: "Environments (CSV)"
+- name: subtypes
+  type: string
+  displayName: "Sub Purpose (CSV of SBX,D,T,S,P)"
+- name: regions
+  type: string
+  displayName: "Regions (CSV - e.g format - uksouth)"
+- name: pairs
+  type: string
+  displayName: "Environment Region Pairs (CSV)"
+- name: subnets
+  type: string
+  displayName: "Subnets (CSV) e.g. 23 for a /23"
+- name: cicdAgent
+  displayName: Primary or Secondary (DR)
+  type: string
+  default: primary
+  values:
+  - primary
+  - secondary
+
+variables:
+- name: project
+  value: ${{ variables['System.TeamProject'] }}
+  readonly: true
+- name: tf_version
+  value: "1.5.0"
+  readonly: true
+- name: TF_VAR_ADO_URL
+  value: "$(System.TeamFoundationCollectionUri)"
+  readonly: true
+- name: TF_VAR_ADO_PROJECT
+  value: "$(System.TeamProject)"
+  readonly: true
+- name: TF_VAR_ADO_REPO
+  value: "$(Build.Repository.Name)"  
+  readonly: true  
+- name: TF_VAR_ADO_PIPELINE
+  value: "$(Build.DefinitionName)"
+  readonly: true  
+- name: tf_input
+  value: "$(System.DefaultWorkingDirectory)/vender"
+  readonly: true
+- name: TF_VAR_BUILDAGENT
+  value: true
+  readonly: true
+- name: TF_LOG
+  value: ""
+  readonly: true
+- group: vend-global-cicd
+- group: vend-cicd-cicd
+- name: TF_VAR_ADO_SERVICECONNECTION
+  value: "$(serviceConnection)"
+  readonly: true
+- name: TF_VAR_ADO_POOL
+  value: "$(pool)"
+  readonly: true
+- name: TF_VAR_WORKLOAD
+  value: "${{ parameters.workload }}"
+  readonly: true
+- name: TF_VAR_ARCHETYPE
+  value: "${{ parameters.archetype }}"
+  readonly: true
+- name: TF_VAR_ENVIRONMENTLIST
+  value: "${{ parameters.environments }}"
+  readonly: true
+- name: TF_VAR_SUBTYPES
+  value: "${{ parameters.subtypes }}"
+  readonly: true
+- name: TF_VAR_REGIONS
+  value: "${{ parameters.regions }}"
+  readonly: true
+- name: TF_VAR_SUBNETS
+  value: "${{ parameters.subnets }}"
+  readonly: true
+- name: TF_VAR_PAIRS
+  value: "${{ parameters.pairs }}"
+  readonly: true
+- name: TF_VAR_TARGET_PROJECT
+  value: "${{ parameters.adoProject }}"
+  readonly: true
+- name: TF_VAR_TARGET_REPO
+  value: "${{ parameters.adoRepo }}"
+  readonly: true
+- name: TF_VAR_STORAGE_CONTAINER
+  value: "cicd"
+  readonly: true
+- name: TF_VAR_STORAGE_STATE_FILE
+  value: "cicd"
+  readonly: true
+
+stages:
+- stage: Setup
+  displayName: "Setup > Vend"
+  jobs:
+  - job: Setup
+    pool:
+      name: $(Pool)
+    displayName: "Setup Vend"
+    steps:
+    - bash: sudo apt-get install -yq unzip jq
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+      inputs:
+        terraformVersion: "$(tf_version)"
+        allowTelemetryCollection: false
+      displayName: "Install > Terraform"
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform init"
+      inputs:
+        command: "init"
+        workingDirectory: "$(tf_input)"
+        backendType: "local"
+        allowTelemetryCollection: false
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform apply"
+      inputs:
+        command: "apply"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ variables['serviceConnection'] }}
+        commandOptions: "-parallelism=1"
+        allowTelemetryCollection: false
+    - task: PublishPipelineArtifact@1
+      inputs:
+        targetPath: $(tf_input)/terraform.tfstate
+        artifactName: 'terraform.tfstate'
+      displayName: "Archive > State"
+      condition: succeededOrFailed()
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform failure rollback"
+      condition: failed()
+      inputs:
+        command: "destroy"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ variables['serviceConnection'] }}
+        commandOptions: "-parallelism=1"
+        allowTelemetryCollection: false
+
+
+- stage: Review
+  displayName: "Review > Vend"
+  dependsOn: Setup
+  jobs:
+  - job: Review
+    pool: server
+    displayName: "Review"
+    steps:
+    - task: ManualValidation@0
+      displayName: "Wait for approval"
+      timeoutInMinutes: 0
+      inputs:
+        instructions: 'Review environment, confirm deployed as expected otherwise reject and the environment will be destroyed'
+
+- stage: Rollback
+  displayName: "Rollback > Vend"
+  dependsOn: Review
+  condition: failed('Review')
+  jobs:
+  - job: Rollback
+    pool:
+      name: $(Pool)
+    displayName: "Destroying Vend"
+    steps:
+    - bash: sudo apt-get install -yq unzip jq
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+      inputs:
+        terraformVersion: "$(tf_version)"
+        allowTelemetryCollection: false
+      displayName: "Install > Terraform"
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform init"
+      inputs:
+        command: "init"
+        workingDirectory: "$(tf_input)"
+        backendType: "local"
+        allowTelemetryCollection: false
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        buildType: 'current'
+        artifactName: 'terraform.tfstate'
+        targetPath: '$(tf_input)'
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform destroy"
+      inputs:
+        command: "destroy"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ variables['serviceConnection'] }}
+        commandOptions: "-parallelism=1"
+        allowTelemetryCollection: false
+
+- stage: Accepted
+  displayName: "Accepted > Vend"
+  dependsOn: Review
+  condition: succeeded('Review')
+  jobs:
+  - job: Accepted
+    pool:
+      name: $(Pool)
+    displayName: "Accepted"
+    steps:
+    - bash: echo "completed"

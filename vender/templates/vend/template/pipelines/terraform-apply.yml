@@ -1,0 +1,58 @@
+parameters:
+  - name: workload
+    type: string
+  - name: environment
+    type: string
+  - name: sequence
+    type: string
+  - name: variableGroup
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: forceUnlockLease
+    type: string
+    default: "None"
+
+jobs:
+- job: apply${{ parameters.environment }}
+  timeoutInMinutes: 180 
+  cancelTimeoutInMinutes: 180
+  pool:
+    name: $(Pool)
+  displayName: "Apply > ${{ parameters.environment }}"
+  ${{ if ne(parameters.sequence, 'None') }}:
+    dependsOn: apply${{ parameters.sequence }}
+  variables:
+  - name: workload_name
+    value: ${{ lower(parameters.workload) }}
+  - name: workload_environment
+    value: ${{ parameters.environment }}
+  - group: ${{ parameters.variableGroup }} 
+  steps:
+    - bash: sudo apt-get install -yq unzip jq
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+      inputs:
+        terraformVersion: "$(tf_version)"
+        allowTelemetryCollection: false
+      displayName: "Install > Terraform"
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform init"
+      inputs:
+        command: "init"
+        workingDirectory: "$(tf_input)"
+        backendType: "azurerm"
+        backendServiceArm: ${{ parameters.serviceConnection }}
+        backendAzureRmResourceGroupName: "$(resourcegroup)"
+        backendAzureRmResourceGroupLocation: "$(location)"
+        backendAzureRmStorageAccountName: "$(storageaccount)"
+        backendAzureRmContainerName: "$(workload_name)"
+        backendAzureRmKey: "$(workload_environment).terraform.tfstate"
+        allowTelemetryCollection: false
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform apply"
+      inputs:
+        command: "apply"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ parameters.serviceConnection }}
+        commandOptions: "-var GLOBAL_DNS_SUBSCRIPTION=$(TF_VAR_GLOBAL_DNS_SUBSCRIPTION) -var GLOBAL_DNS_RESOURCE_GROUP=$(TF_VAR_GLOBAL_DNS_RESOURCE_GROUP) -var-file vars-global.tfvars -var-file vars-$(workload_environment).tfvars"
+        allowTelemetryCollection: false

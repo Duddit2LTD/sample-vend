@@ -1,0 +1,35 @@
+# Terraform Validation Template.
+#
+# Purpose: Validate terraform to ensure validity
+#
+# Author: I Clark
+
+jobs:
+- job: TerraformValidate
+  pool:
+    name: "CICD Terraform Validation Pool"
+  displayName: "Terraform > install, init and validate"
+  continueOnError: false
+  steps:
+  - bash: sudo apt-get install -yq unzip jq  
+  - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+    inputs:
+      terraformVersion: "$(tf_version)"
+    displayName: "Install > terraform"
+  - bash: |
+      sudo mv ./backend.tf ./backend.tf.azure
+    workingDirectory: $(tf_input)
+    displayName: "Setup > Remove Backend"
+  - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+    condition: succeeded()
+    inputs:
+      command: "init"
+      workingDirectory: $(tf_input)
+      backendType: "local"
+      ensureBackend: false
+    displayName: "Run > terraform init (local bootstrap)"        
+  - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+    inputs:
+      command: "validate"
+      workingDirectory: $(tf_input)
+    displayName: "Run > terraform validate"

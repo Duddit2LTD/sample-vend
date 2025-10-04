@@ -1,0 +1,33 @@
+trigger: none
+
+parameters:
+- name: workload
+  default: cicd
+- name: environments
+  type: object
+  default:
+  - name: cicd
+    sequenceFwd: None
+    sequenceBck: None
+- name: deploymentAction
+  displayName: Deployment Action (Apply/Destroy/Update Configuration)
+  type: string
+  default: Apply
+  values:
+  - Apply
+  - Destroy
+- name: cicdAgent
+  displayName: Primary or Secondary (DR)
+  type: string
+  default: primary
+  values:
+  - primary
+  - secondary
+
+extends:
+  template: /pipelines/terraform-stages.yml
+  parameters:
+    deploymentAction: ${{ parameters.deploymentAction }}
+    project: ${{ replace(variables['System.TeamProject'],' ','-') }}
+    workload: ${{ parameters.workload}}
+    environments: ${{ parameters.environments }}

@@ -1,0 +1,68 @@
+parameters:
+  - name: workload
+    type: string
+  - name: environment
+    type: string
+  - name: sequence
+    type: string
+  - name: variableGroup
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: forceUnlockLease
+    type: string
+    default: "None"
+
+jobs:
+- job: destroy${{ parameters.environment }}
+  pool:
+    name: $(Pool)
+  displayName: "Destroy > ${{ parameters.environment }}"
+  ${{ if ne(parameters.sequence, 'None') }}:
+    dependsOn: destroy${{ parameters.sequence }}
+  variables:
+  - name: workload_name
+    value: ${{ parameters.workload }}
+  - name: workload_environment
+    value: ${{ parameters.environment }}
+  - group: ${{ parameters.variableGroup }} 
+
+  steps:
+    - bash: sudo apt-get install -yq unzip jq
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+      inputs:
+        terraformVersion: "$(tf_version)"
+        allowTelemetryCollection: false
+      displayName: "Install > Terraform"
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform init"
+      inputs:
+        command: "init"
+        workingDirectory: "$(tf_input)"
+        backendType: "azurerm"
+        backendServiceArm: ${{ parameters.serviceConnection }}
+        backendAzureRmResourceGroupName: "$(resourcegroup)"
+        backendAzureRmResourceGroupLocation: "$(location)"
+        backendAzureRmStorageAccountName: "$(storageaccount)"
+        backendAzureRmContainerName: "$(workload_name)"
+        backendAzureRmKey: "$(workload_environment).terraform.tfstate"
+        allowTelemetryCollection: false
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > Force Unlock lease"
+      condition: and (succeeded(), ne( '${{ parameters.forceUnlockLease }}' , 'None'))
+      name: unlock
+      inputs:
+        command: "forceunlock"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ parameters.serviceConnection }}
+        lockid: '${{ parameters.forceUnlockLease }}'
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > Terraform Destroy"
+      condition: succeeded()
+      inputs:
+        command: "destroy"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ parameters.serviceConnection }}
+        commandOptions: "-var GLOBAL_DNS_SUBSCRIPTION=$(TF_VAR_GLOBAL_DNS_SUBSCRIPTION) -var GLOBAL_DNS_RESOURCE_GROUP=$(TF_VAR_GLOBAL_DNS_RESOURCE_GROUP) -var-file vars-global.tfvars -var-file vars-$(workload_environment).tfvars"
+        allowTelemetryCollection: false
+

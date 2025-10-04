@@ -1,0 +1,21 @@
+jobs:
+- job: TerraformScan
+  pool:
+    vmimage: "ubuntu-latest"
+  displayName: "Terraform > Security Scan"
+  steps:
+  - task: UseDotNet@2
+    displayName: 'Install .NET Core 6.0 SDK'
+    inputs:
+      packageType: 'sdk'
+      version: '6.0.x'
+  - task: MicrosoftSecurityDevOps@1
+    displayName: 'Microsoft DevOps Security Scans'
+    inputs:
+      tools: 'credscan,checkov'
+      break: true
+      publish: true
+    env:
+      GDN_CHECKOV_CREATECONFIG: 'checkov-config.yaml'
+      GDN_CHECKOV_SHOWCONFIG: 'true'
+      GDN_CHECKOV_SKIPCHECK: 'CKV_TF_2'

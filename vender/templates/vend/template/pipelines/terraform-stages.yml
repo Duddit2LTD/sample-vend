@@ -1,0 +1,106 @@
+parameters:
+- name: deploymentAction
+  displayName: Deployment Action (Apply/Destroy)
+  type: string
+  default: Apply
+  values:
+  - Apply
+  - Destroy
+- name: project
+  type: string
+- name: workload
+  type: string
+- name: environments
+  type: object
+
+variables:
+- name: tf_version
+  value: "1.5.0"
+  readonly: true
+- name: TF_VAR_ADO_URL
+  value: "$(System.TeamFoundationCollectionUri)"
+  readonly: true
+- name: TF_VAR_ADO_PROJECT
+  value: "$(System.TeamProject)"
+  readonly: true
+- name: TF_VAR_ADO_REPO
+  value: "$(Build.Repository.Name)"  
+  readonly: true  
+- name: TF_VAR_ADO_PIPELINE
+  value: "$(Build.DefinitionName)"
+  readonly: true  
+- name: tf_input
+  value: "$(System.DefaultWorkingDirectory)"
+  readonly: true
+- name: TF_VAR_BUILDAGENT
+  value: true
+  readonly: true
+- name: TF_LOG
+  value: ""
+  readonly: true
+- group: vend-global-${{ parameters.workload }}
+
+stages:
+
+- stage: validateTerraform
+  displayName: "Validate > Terraform"
+  jobs:
+  - template: /pipelines/terraform-validate.yml
+
+- stage: "runCheckov"
+  displayName: "Scan > Terraform"
+  dependsOn:
+  - validateTerraform
+  condition: succeeded()
+  jobs:
+  - template: /pipelines/terraform-scan.yml
+
+- stage: "plan"
+  displayName: 'Plan > Terraform'
+  dependsOn:
+  - runCheckov
+  - validateTerraform
+  condition: and ( succeeded(), eq( '${{ parameters.deploymentAction }}' , 'Apply') )
+  jobs:
+  - ${{ each env in parameters.environments }}:
+    - template: /pipelines/terraform-plan.yml
+      parameters:
+        workload: ${{ parameters.workload }}
+        environment: ${{ env.name }}
+        sequence: ${{ env.sequenceFwd }}
+        variableGroup: vend-${{ parameters.workload }}-${{ env.name }}
+        serviceConnection: '${{ parameters.project }}-${{ parameters.workload }}-primary-${{ env.name }}'
+
+- stage: "apply"
+  displayName: 'Apply > Terraform'
+  dependsOn:
+  - runCheckov
+  - validateTerraform
+  - plan
+  condition: and ( succeeded(), eq( '${{ parameters.deploymentAction }}' , 'Apply'), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+  - ${{ each env in parameters.environments }}:
+    - template: /pipelines/terraform-apply.yml
+      parameters:
+        workload: ${{ parameters.workload }}
+        environment: ${{ env.name }}
+        sequence: ${{ env.sequenceFwd }}
+        variableGroup: vend-${{ parameters.workload }}-${{ env.name }}
+        serviceConnection: '${{ parameters.project }}-${{ parameters.workload }}-primary-${{ env.name }}'
+
+- stage: "destroy"
+  displayName: 'Destroy > Terraform'
+  dependsOn:
+  - runCheckov
+  - validateTerraform
+  condition: and ( succeeded(), eq( '${{ parameters.deploymentAction }}' , 'Destroy'), ne(variables['Build.Reason'], 'PullRequest'))
+  jobs:
+  - ${{ each env in parameters.environments }}:
+    - template: /pipelines/terraform-destroy.yml
+      parameters:
+        workload: ${{ parameters.workload }}
+        environment: ${{ env.name }}
+        sequence: ${{ env.sequenceFwd }}
+        variableGroup: vend-${{ parameters.workload }}-${{ env.name }}
+        serviceConnection: '${{ parameters.project }}-${{ parameters.workload }}-primary-${{ env.name }}'
+

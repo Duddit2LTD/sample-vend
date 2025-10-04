@@ -1,0 +1,123 @@
+trigger: none
+
+parameters:
+- name: Workload
+  displayName: The name to give the workload being bootstrapped
+  type: string
+  default: cicd
+- name: deploymentAction
+  displayName: Deployment Action (Apply/Destroy)
+  type: string
+  default: Apply
+  values:
+  - Apply
+  - Destroy
+- name: ServiceConnection
+  displayName: Select the service connection to utilise
+  type: string
+  default: 'elz vend bootstrap'
+
+variables:
+# Define the service connection to be used for this pipeline
+- name: SERVICE_CONNECTION
+  value: '${{ parameters.ServiceConnection }}'
+  readonly: true
+# Declare the location of the primary terraform files
+- name: tf_input
+  value: "$(System.DefaultWorkingDirectory)"
+  readonly: true
+# what version of terraform should be used
+- name: tf_version
+  value: "1.5.0"
+  readonly: true
+# Which environment to use for bootstrap (not used for CICD)
+- name: TF_VAR_workload_environment
+  value: '${{ parameters.Workload }}'
+  readonly: true
+- name: poolname
+  value: ""
+# Variables for the platform setup
+- name: TF_VAR_WORKLOAD_NAME
+  value: ${{ parameters.Workload }}
+  readonly: true
+- name: TF_VAR_ADO_URL
+  value: "$(System.TeamFoundationCollectionUri)"
+  readonly: true
+- name: TF_VAR_ADO_PROJECT
+  value: "$(System.TeamProject)"
+  readonly: true
+- name: TF_VAR_ADO_REPO
+  value: "$(Build.Repository.Name)"
+  readonly: true
+- name: TF_VAR_ADO_PIPELINE
+  value: "$(Build.DefinitionName)"
+  readonly: true
+# Only used in bootstrapping mode
+- name: TF_VAR_BOOTSTRAP
+  value: true
+  readonly: true
+# Terraform Debugging if needed
+- name: TF_LOG
+  value: ""
+  readonly: true
+
+stages:
+
+  - stage: rollbackTerraform
+    displayName: "Rollback"
+    jobs:
+      - job: waitForValidation
+        displayName: "Wait > Wait for inspection before deleting"
+        pool: "server"
+        timeoutInMinutes: 70 # Wait 70 mins, but validation will resume after 60
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 60 # task times out in 1 hour
+            inputs:
+              notifyUsers: 
+              instructions: "Pausing to allow inspection of failure for 1 hour or until approval is granted."
+              onTimeout: "resume"        
+      - job: terraformJobs
+        pool:
+          vmImage: "ubuntu-latest"
+        displayName: "Terraform > Destroy"
+        dependsOn: waitForValidation
+        steps:
+          - bash: |
+              export DEBIAN_FRONTEND=noninteractive
+              sudo apt-get update
+              sudo apt-get -yq install unzip        
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(tf_version)"
+            displayName: "Install > terraform"
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend"
+          - task: DownloadSecureFile@1
+            name: securestate
+            inputs:
+              secureFile: "terraform.tfstate"
+          - bash: |
+              sudo mv $(securestate.SecureFilePath) ./terraform.tfstate
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Get State"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            condition: succeeded()
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              backendType: "local"
+              ensureBackend: false
+            displayName: "Run > terraform init (local bootstrap)"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Destroying resources"
+            condition: succeeded()
+            inputs:
+              command: "destroy"
+              runAzLogin: "${TF_VAR_BOOTSTRAP}"
+              workingDirectory: '$(tf_input)'
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              commandOptions: "-var ADO_PAT=$(System.AccessToken)  -var-file vars-global.tfvars -var-file vars-$(TF_VAR_workload_environment).tfvars"
