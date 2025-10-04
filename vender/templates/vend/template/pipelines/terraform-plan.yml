@@ -1,0 +1,81 @@
+parameters:
+  - name: workload
+    type: string
+  - name: environment
+    type: string
+  - name: sequence
+    type: string
+  - name: variableGroup
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: forceUnlockLease
+    type: string
+    default: "None"
+
+jobs:
+- job: plan${{ parameters.environment }}
+  pool:
+    name: $(Pool)
+  displayName: "Plan > ${{ parameters.environment }}"
+  ${{ if ne(parameters.sequence, 'None') }}:
+    dependsOn: plan${{ parameters.sequence }}
+  variables:
+  - name: workload_name
+    value: ${{ lower(parameters.workload) }}
+  - name: workload_environment
+    value: ${{ parameters.environment }}
+  - group: ${{ parameters.variableGroup }}
+  steps:
+    - bash: sudo apt-get install -yq unzip jq
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+      inputs:
+        terraformVersion: "$(tf_version)"
+        allowTelemetryCollection: false
+      displayName: "Install > Terraform"
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > terraform init"
+      inputs:
+        command: "init"
+        workingDirectory: "$(tf_input)"
+        backendType: "azurerm"
+        backendServiceArm: ${{ parameters.serviceConnection }}
+        backendAzureRmResourceGroupName: "$(resourcegroup)"
+        backendAzureRmResourceGroupLocation: "$(location)"
+        backendAzureRmStorageAccountName: "$(storageaccount)"
+        backendAzureRmContainerName: "$(workload_name)"
+        backendAzureRmKey: "$(workload_environment).terraform.tfstate"
+        ensureBackend: true
+        allowTelemetryCollection: false
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > Force Unlock lease"
+      condition: and (succeeded(), ne( '${{ parameters.forceUnlockLease }}' , 'None'))
+      name: unlock
+      inputs:
+        command: "forceunlock"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ parameters.serviceConnection }}
+        lockid: '${{ parameters.forceUnlockLease }}'
+    - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+      displayName: "Run > Terraform Plan"
+      name: plan   
+      inputs:
+        command: "plan"
+        workingDirectory: "$(tf_input)"
+        environmentServiceName: ${{ parameters.serviceConnection }}
+        publishPlanResults: "$(environment)Plan"
+        commandOptions: "-out=$(tf_input)/terraform.tfplan -detailed-exitcode -var GLOBAL_DNS_SUBSCRIPTION=$(TF_VAR_GLOBAL_DNS_SUBSCRIPTION) -var GLOBAL_DNS_RESOURCE_GROUP=$(TF_VAR_GLOBAL_DNS_RESOURCE_GROUP) -var-file vars-global.tfvars -var-file vars-$(workload_environment).tfvars"
+        allowTelemetryCollection: false
+    - bash: |
+        terraform show -json $(tf_input)/terraform.tfplan | jq "." > $(tf_input)/terraform.tfplan.json
+        TERRAFORM_PLAN_HAS_DESTROY_CHANGES=$(jq '[.resource_changes // []|.[]|{"address":.address,"actions":.change.actions[0]}|select(.actions=="delete")]|length>0' "$(tf_input)/terraform.tfplan.json")
+        if [ "$TERRAFORM_PLAN_HAS_CHANGES" = true ] && [ "$TERRAFORM_PLAN_HAS_DESTROY_CHANGES" = false ] ; then
+          echo "##vso[task.setvariable variable=HAS_CHANGES;isOutput=true]true"
+        fi
+        if [ "$TERRAFORM_PLAN_HAS_CHANGES" = true ] && [ "$TERRAFORM_PLAN_HAS_DESTROY_CHANGES" = true ] ; then
+          echo "##vso[task.setvariable variable=HAS_CHANGES;isOutput=true]true"
+          echo "##vso[task.setvariable variable=HAS_DESTROY_CHANGES;isOutput=true]true"
+        fi
+      name: "tfchanges"
+      displayName: "Plan > Determine Result"
+      condition: succeeded()

@@ -1,0 +1,13 @@
+resources:
+   repositories:
+   - repository: templates
+     type: git
+     name: cicd/pipelines
+
+extends:
+  template: terraform-validate.yml@templates
+  template: terraform-check.yml@templates
+  template: terraform-plan.yml@templates
+  template: terraform-apply.yml@templates
+  template: terraform-destroy.yml@templates
+

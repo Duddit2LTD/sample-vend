@@ -1,0 +1,43 @@
+# Find the existing pipeline (if specified)
+data "azuredevops_build_definition" "existing_pipeline" {
+  count      = var.build_queue_name != null ? 1 : 0
+  project_id = var.ado_project_id
+  name       = var.build_queue_name
+}
+
+# Grant pipeline access to the queue
+resource "azuredevops_pipeline_authorization" "pipeline_pool" {
+  count       = var.build_queue_name != null && var.setup_pool ? 1 : 0
+  project_id  = var.ado_project_id
+  resource_id = azuredevops_agent_queue.runner_pool[0].id
+  pipeline_id = data.azuredevops_build_definition.existing_pipeline[0].id
+  type        = "queue"
+  lifecycle {
+    ignore_changes = [ pipeline_id ]
+  }  
+}
+
+# Grant pipeline access to the service connection
+resource "azuredevops_pipeline_authorization" "pipeline_serviceconnection" {
+  count       = var.build_queue_name != null ? 1 : 0
+  project_id  = var.ado_project_id
+  resource_id = azuredevops_serviceendpoint_azurerm.vend_fedaccess_endpoint.id
+  pipeline_id = data.azuredevops_build_definition.existing_pipeline[0].id
+  type        = "endpoint"
+  lifecycle {
+    ignore_changes = [ pipeline_id ]
+  }
+
+}
+
+# Grant pipeline access to the sub variable group
+resource "azuredevops_pipeline_authorization" "pipeline_variablegroup" {
+  count       = var.build_queue_name != null ? 1 : 0
+  project_id  = var.ado_project_id
+  resource_id = azuredevops_variable_group.tf_adovg_cicdsub.id
+  pipeline_id = data.azuredevops_build_definition.existing_pipeline[0].id
+  type        = "variablegroup"
+  lifecycle {
+    ignore_changes = [ pipeline_id ]
+  }
+}

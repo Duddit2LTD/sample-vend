@@ -1,0 +1,166 @@
+locals {
+
+  workload_prefix_pool = "fbd-p-eun-cicd"
+
+  excluded_regions = [
+    "westeurope" # Capacity issues
+  ]
+  included_regions = [
+    "australiaeast", "brazilsouth", "canadacentral", "centralus", "westeurope", "germanywestcentral", "italynorth", "japaneast", "uksouth", "eastus", "eastus2", "southafricanorth", "southcentralus", "southeastasia", "switzerlandnorth", "swedencentral", "westus3", "centralindia", "eastasia", "northeurope", "koreacentral"
+  ]
+  regions         = [for region in module.regions.regions : region.name if !contains(local.excluded_regions, region.name) && contains(local.included_regions, region.name)]
+  selected_region = var.location
+
+  resource_providers_to_register = {
+    dev_center = {
+      resource_provider = "Microsoft.DevCenter"
+    }
+    devops_infrastructure = {
+      resource_provider = "Microsoft.DevOpsInfrastructure"
+    }
+  }
+}
+
+module "naming_adopool" {
+  # checkov:skip=CKV_TF_1: Module has no hash
+  source = "Azure/naming/azurerm"
+  prefix = compact([local.workload_prefix_pool, "agnt"])
+}
+
+data "azurerm_resource_group" "cicd" {
+  provider = azurerm.subscription
+  name     = module.subscription_resources[0].cicd_resource_group
+}
+
+data "azurerm_resource_group" "net" {
+  provider = azurerm.subscription
+  name     = module.subscription_resources[0].network_resource_group
+}
+
+resource "azapi_resource_action" "devopsprovs" {
+  for_each = local.resource_providers_to_register
+  resource_id = module.subscription[0].subscription_resource_id
+  type        = "Microsoft.Resources/subscriptions@2021-04-01"
+  action      = "providers/${each.value.resource_provider}/register"
+  method      = "POST"
+}
+
+resource "random_string" "rbac" {
+  length  = 6
+  numeric = true
+  special = false
+  upper   = false
+}
+
+resource "azurerm_role_definition" "devopsprovsrbac" {
+  provider    = azurerm.subscription
+  name        = "Virtual Network Contributor for DevOpsInfrastructure"
+  scope       = data.azurerm_resource_group.net.id
+  description = "Custom Role for Virtual Network Contributor for DevOpsInfrastructure"
+
+  permissions {
+    actions = [
+      "Microsoft.Network/virtualNetworks/subnets/join/action",
+      "Microsoft.Network/virtualNetworks/subnets/serviceAssociationLinks/validate/action",
+      "Microsoft.Network/virtualNetworks/subnets/serviceAssociationLinks/write",
+      "Microsoft.Network/virtualNetworks/subnets/serviceAssociationLinks/delete"
+    ]
+  }
+}
+
+data "azuread_service_principal" "pool" {
+  display_name = "DevOpsInfrastructure" # This is a special built in service principal (see: https://learn.microsoft.com/en-us/azure/devops/managed-devops-pools/configure-networking?view=azure-devops&tabs=azure-portal#to-check-the-devopsinfrastructure-principal-access)
+}
+
+resource "azurerm_dev_center" "pool" {
+  provider            = azurerm.subscription
+  location            = data.azurerm_resource_group.cicd.location
+  name                = replace(module.naming.naming_adopool.custom_provider.name, "custom", "dc")
+  resource_group_name = data.azurerm_resource_group.cicd.name
+  depends_on          = [azapi_resource_action.resource_provider_registration]
+}
+
+resource "azurerm_dev_center_project" "pool" {
+  provider            = azurerm.subscription
+  dev_center_id       = azurerm_dev_center.pool.id
+  location            = data.azurerm_resource_group.cicd.location
+  name                = replace(module.naming.naming_adopool.custom_provider.name, "custom", "dcp")
+  resource_group_name = data.azurerm_resource_group.cicd.name
+}
+
+resource "azurerm_subnet" "pool_subnet" {
+  # checkov:skip=CKV2_AZURE_31: Subnet gets associated with nsg later
+  provider             = azurerm.subscription
+  name                 = "sn-pool"
+  resource_group_name  = module.subscription_resources[0].network_resource_group
+  virtual_network_name = module.subscription_resources[0].network_vnet_name
+  address_prefixes     = ["172.24.74.0/26"]
+  service_endpoints    = ["Microsoft.Storage", "Microsoft.KeyVault"]
+  delegation {
+    name = "Microsoft.App.environments"
+    service_delegation {
+      name = "Microsoft.App/environments"
+      actions = [
+        "Microsoft.Network/virtualNetworks/subnets/join/action",
+      ]
+    }
+  }  
+  private_endpoint_network_policies             = "Disabled"
+  private_link_service_network_policies_enabled = false
+}
+
+resource "azurerm_subnet_network_security_group_association" "pool-nsg-assoc" {
+  provider                  = azurerm.subscription
+  subnet_id                 = azurerm_subnet.pool_subnet.id
+  network_security_group_id = module.subscription_resources[0].network_security_group_id
+}
+
+resource "azurerm_subnet_route_table_association" "pool-rt-assoc" {
+  # checkov:skip=CKV2_AZURE_31: Subnet gets associated with nsg later
+  provider       = azurerm.subscription
+  subnet_id      = azurerm_subnet.pool_subnet.id
+  route_table_id = module.subscription_resources[0].network_route_table_id
+}
+
+resource "azurerm_role_assignment" "pool_net_reader" {
+  provider             = azurerm.subscription
+  scope                = module.subscription_resources[0].network_vnet_id
+  role_definition_name = "Reader"
+  principal_id         = data.azuread_service_principal.pool.principal_id
+}
+
+resource "azurerm_role_assignment" "pool_net_custom" {
+  provider             = azurerm.subscription
+  scope                = "${module.subscription_resources[0].keyvault_id}/keys/${module.subscription_resources[0].storage_cmk_key_name}"
+  role_definition_id   = azurerm_role_definition.devopsprovsrbac.id
+  principal_id         = data.azuread_service_principal.pool.principal_id
+}
+
+module "managed_devops_pool" {
+  providers = {
+    azurerm = azurerm.subscription
+  }
+  source                         = "Azure/avm-res-devopsinfrastructure-pool/azurerm"
+  resource_group_name            = data.azurerm_resource_group.pool.name
+  location                       = data.azurerm_resource_group.cicd.location
+  name                           = replace(module.naming.naming_adopool.custom_provider.name, "custom", "mdp")
+  dev_center_project_resource_id = azurerm_dev_center_project.pool.id
+  subnet_id                      = azurerm_subnet.pool_subnet.id
+  organization_profile = {
+    organizations = [{
+      name     = "Freshfield-Cloud-Ops"
+      projects = [data.azuredevops_project.ado_project.name, "Templates and Modules"]
+    }]
+  }
+  enable_telemetry = false
+  tags = merge(
+    var.tags,
+    {
+      "description" = "Managed Pool components for ${local.workload_prefix_pool}",
+      "component"   = "${local.workload_prefix_pool}"
+  })    
+  depends_on = [
+    azapi_resource_action.resource_provider_registration,
+    module.virtual_network
+  ]
+}

@@ -1,0 +1,450 @@
+trigger: none
+
+parameters:
+- name: Workload
+  displayName: The name to give the workload being bootstrapped
+  type: string
+  default: cicd
+- name: deploymentAction
+  displayName: Deployment Action (Apply/Destroy)
+  type: string
+  default: Apply
+  values:
+  - Apply
+  - Destroy
+- name: ServiceConnection
+  displayName: Select the service connection to utilise
+  type: string
+  default: 'elz vend bootstrap'
+
+variables:
+# Define the service connection to be used for this pipeline
+- name: SERVICE_CONNECTION
+  value: '${{ parameters.ServiceConnection }}'
+  readonly: true
+# Declare the location of the primary terraform files
+- name: tf_input
+  value: "$(System.DefaultWorkingDirectory)"
+  readonly: true
+# what version of terraform should be used
+- name: tf_version
+  value: "1.5.0"
+  readonly: true
+- name: poolname
+  value: ""
+# Variables for the platform setup
+- name: TF_VAR_ADO_URL
+  value: "$(System.TeamFoundationCollectionUri)"
+  readonly: true
+- name: TF_VAR_ADO_PROJECT
+  value: "$(System.TeamProject)"
+  readonly: true
+- name: TF_VAR_ADO_REPO
+  value: "$(Build.Repository.Name)"
+  readonly: true
+- name: TF_VAR_ADO_PIPELINE
+  value: "$(Build.DefinitionName)"
+  readonly: true
+# Only used in bootstrapping mode
+- name: TF_VAR_BOOTSTRAP
+  value: true
+  readonly: true
+# Terraform Debugging if needed
+- name: TF_LOG
+  value: ""
+  readonly: true
+
+stages:
+
+  - stage: bootStrapCheck
+    jobs:
+    - job: bootStrapCheck
+      pool:
+        vmimage: "ubuntu-latest"
+      steps:
+      - task: PowerShell@2
+        inputs:
+          targetType: 'inline'
+          script: |
+            $URL = "$Env:TF_VAR_ADO_URL$Env:TF_VAR_ADO_PROJECT/_apis/distributedtask/variablegroups?api-version=7.2-preview.2"
+            $Result = Invoke-RestMethod -Uri $URL -Headers @{ Authorization = “Bearer $(System.AccessToken)” } -Method Get
+            if ($Result.value.name -contains 'vend-global-${{parameters.Workload}}') {
+              write-host "##vso[task.setvariable variable=isBootStrapped;isoutput=true]Yes"
+              write-host "Already bootstrapped"
+            }
+            else {
+              write-host "##vso[task.setvariable variable=isBootStrapped;isoutput=true]No"
+              write-host "Not bootstrapped"
+            }
+        name: bootStrapCheck
+
+  # Validate Terraform - ensure the code is validate before attempting anything
+  - stage: validateTerraform
+    displayName: "Validate"
+    dependsOn:
+      - bootStrapCheck
+    condition: succeeded()
+    jobs:
+      - job: terraformJobs
+        pool:
+          vmimage: "ubuntu-latest"
+        displayName: "Validate > install, init and validate Terraform"
+        continueOnError: false
+        steps:
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(tf_version)"
+            displayName: "Install > Terraform"
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              backendType: "local"
+              ensureBackend: false
+            displayName: "Run > Terraform init (local)"        
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            inputs:
+              command: "validate"
+              workingDirectory: $(tf_input)
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+            displayName: "Run > terraform validate"
+
+  # Run Checkov, upload results and halt if there any problems found
+  - stage: scanTerraform
+    displayName: "Quality/Security"
+    dependsOn:
+      - bootStrapCheck
+      - validateTerraform
+    condition: succeeded()
+    jobs:
+      - job: runCheckov
+        pool:
+          vmimage: "ubuntu-latest"
+        displayName: "Scan > Checkov (Pull, run and publish results of Checkov scan)"
+        steps:
+          - bash: |
+              docker pull bridgecrew/checkov
+            workingDirectory: $(System.DefaultWorkingDirectory)
+            displayName: "Pull > bridgecrew/checkov"
+          - bash: |
+              docker run --volume "$(System.DefaultWorkingDirectory)/modules":/modules --volume $(tf_input):/tf bridgecrew/checkov --directory /tf --output junitxml --soft-fail > $(pwd)/CheckovReport.xml
+            workingDirectory: $(System.DefaultWorkingDirectory)
+            displayName: "Run > checkov"
+          - task: PublishTestResults@2
+            displayName: "Publish > Checkov scan results"
+            inputs:
+              testRunTitle: "Checkov Results"
+              failTaskOnFailedTests: true
+              testResultsFormat: "JUnit"
+              testResultsFiles: "CheckovReport.xml"
+              searchFolder: "$(System.DefaultWorkingDirectory)"
+            
+  # Plan Terraform locally, and check outcome
+  - stage: planTerraform
+    displayName: "Plan"
+    dependsOn:
+      - bootStrapCheck
+      - validateTerraform
+      - scanTerraform
+    condition: and ( succeeded(), ${{ eq(parameters.deploymentAction, 'Apply') }} , eq(dependencies.bootStrapCheck.outputs['bootStrapCheck.bootStrapCheck.isBootStrapped'], 'No') )
+    jobs:
+      - job: terraformJobs
+        pool:
+          vmImage: "ubuntu-latest"
+        displayName: "Plan > Install, Init & Plan Terraform"
+        steps:
+          - bash: |
+              export DEBIAN_FRONTEND=noninteractive
+              sudo apt-get update
+              sudo apt-get -yq install unzip
+            workingDirectory: $(System.DefaultWorkingDirectory)
+            displayName: "Install > Required utilities"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(tf_version)"
+            displayName: "Install > Terraform"
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend for bootstrap"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Run > terraform init"
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              backendType: "local"
+              ensureBackend: false
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Run > terraform plan"
+            inputs:
+              command: "plan"
+              workingDirectory: $(tf_input)
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              publishPlanResults: "Bootstrap Plan Global"
+              commandOptions: "-out=$(tf_input)/terraform.tfplan -detailed-exitcode -var ADO_PAT=$(System.AccessToken) -var-file vars-global.tfvars -var-file vars-${{ parameters.Workload }}.tfvars"
+
+  # Check Approval, then apply Terraform locally, and bootstrap the state
+  - stage: applyTerraform
+    displayName: "Apply"
+    dependsOn:
+      - bootStrapCheck
+      - validateTerraform
+      - scanTerraform
+      - planTerraform
+    condition: and ( succeeded(), ${{ eq(parameters.deploymentAction, 'Apply') }} , eq(dependencies.bootStrapCheck.outputs['bootStrapCheck.bootStrapCheck.isBootStrapped'], 'No') )
+    jobs:
+      - job: waitForValidation
+        displayName: "Wait > Wait for manual appoval"
+        pool: "server"
+        timeoutInMinutes: 4320 # job times out in 3 days
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 1440 # task times out in 1 day
+            inputs:
+              notifyUsers: 
+              instructions: "Please review the output of Terraform plan before approving."
+              onTimeout: "reject"    
+      - job: terraformJobs
+        dependsOn: waitForValidation
+        pool:
+          vmImage: "ubuntu-latest"
+        displayName: "Terraform > install, init & apply"
+        steps:
+          - bash: |
+              export DEBIAN_FRONTEND=noninteractive
+              sudo apt-get update
+              sudo apt-get -yq install unzip
+            workingDirectory: $(System.DefaultWorkingDirectory)
+            displayName: "Install > unzip"        
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(tf_version)"
+            displayName: "Install > terraform"
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend for bootstrap"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              backendType: "local"
+              ensureBackend: false
+            displayName: "Run > terraform init (local bootstrap)"        
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            inputs:
+              command: "apply"
+              workingDirectory: $(tf_input)
+              runAzLogin: "${TF_VAR_BOOTSTRAP}"
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              commandOptions: "-var ADO_PAT=$(System.AccessToken) -var-file vars-global.tfvars -var-file vars-${{ parameters.Workload }}.tfvars"
+            displayName: "Run > terraform apply"
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(System.DefaultWorkingDirectory)/terraform.tfstate
+              artifactName: 'statebackup'
+            displayName: "Archive > State"
+            condition: succeededOrFailed()
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Process > terraform outputs"
+            condition: succeeded()
+            inputs:
+              command: output
+              workingDirectory: $(tf_input)
+          - bash: |
+              sudo mv ./backend.tf.azure ./backend.tf
+            condition: and( succeeded(), ne(variables['TF_OUT_STATE_LOCATION'], ''), ne(variables['TF_OUT_STATE_RESOURCEGROUP'], ''),ne(variables['TF_OUT_STATE_STORAGEACCOUNT'], ''),ne(variables['TF_OUT_STATE_STORAGECONTAINER'], ''))          
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Re-instate Backend config"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Migrate > State to Azure"
+            condition: and( succeeded(), ne(variables['TF_OUT_STATE_LOCATION'], ''), ne(variables['TF_OUT_STATE_RESOURCEGROUP'], ''),ne(variables['TF_OUT_STATE_STORAGEACCOUNT'], ''),ne(variables['TF_OUT_STATE_STORAGECONTAINER'], ''))          
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              backendType: "azurerm"
+              backendAzureRmResourceGroupName: "$(TF_OUT_STATE_RESOURCEGROUP)"
+              backendAzureRmResourceGroupLocation: "$(TF_OUT_STATE_LOCATION)"
+              backendAzureRmStorageAccountName: "$(TF_OUT_STATE_STORAGEACCOUNT)"
+              backendAzureRmContainerName: "$(TF_OUT_STATE_STORAGECONTAINER)"
+              backendAzureRmKey: "${{ parameters.Workload }}.terraform.tfstate"
+              backendServiceArm: "$(SERVICE_CONNECTION)"
+              commandOptions: "-migrate-state -force-copy"
+              ensureBackend: true
+
+  - stage: rollbackTerraform
+    displayName: "Rollback"
+    dependsOn:
+      - bootStrapCheck
+      - validateTerraform
+      - scanTerraform
+      - planTerraform
+      - applyTerraform
+    condition: and ( failed(), ${{ eq(parameters.deploymentAction, 'Apply') }} , eq(dependencies.bootStrapCheck.outputs['bootStrapCheck.bootStrapCheck.isBootStrapped'], 'No') )
+    jobs:
+      - job: waitForValidation
+        displayName: "Wait > Wait for inspection before deleting"
+        pool: "server"
+        timeoutInMinutes: 70 # Wait 70 mins, but validation will resume after 60
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 60 # task times out in 1 hour
+            inputs:
+              notifyUsers: 
+              instructions: "Pausing to allow inspection of failure for 1 hour or until approval is granted."
+              onTimeout: "resume"        
+      - job: terraformJobs
+        pool:
+          vmImage: "ubuntu-latest"
+        displayName: "Terraform > Destroy"
+        dependsOn: waitForValidation
+        steps:
+          - bash: |
+              export DEBIAN_FRONTEND=noninteractive
+              sudo apt-get update
+              sudo apt-get -yq install unzip        
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(tf_version)"
+            displayName: "Install > terraform"
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend"
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              buildType: 'current'
+              artifactName: 'statebackup'
+              targetPath: '$(tf_input)'       
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            condition: succeeded()
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              backendType: "local"
+              ensureBackend: false
+            displayName: "Run > terraform init (local bootstrap)"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Destroying resources"
+            condition: succeeded()
+            inputs:
+              command: "destroy"
+              runAzLogin: "${TF_VAR_BOOTSTRAP}"
+              workingDirectory: '$(tf_input)'
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              commandOptions: "-var ADO_PAT=$(System.AccessToken)  -var-file vars-global.tfvars -var-file vars-${{ parameters.Workload }}.tfvars"
+
+  - stage: Destroy
+    displayName: "Destroy"
+    dependsOn:
+      - bootStrapCheck
+      - validateTerraform
+      - scanTerraform
+    condition: and ( succeeded(), ${{ eq(parameters.deploymentAction, 'Destroy') }} , eq(dependencies.bootStrapCheck.outputs['bootStrapCheck.bootStrapCheck.isBootStrapped'], 'Yes') )
+    variables:
+      - ${{ if eq(parameters.deploymentAction, 'Destroy') }}:
+        - group: 'vend-global-${{ parameters.workload }}'
+        - group: 'vend-${{ parameters.workload }}-${{ parameters.workload }}' 
+    jobs:
+      - job: waitForValidation
+        displayName: "Wait > Wait for inspection before deleting"
+        pool: "server"
+        timeoutInMinutes: 70 # Wait 70 mins, but validation will resume after 60
+        steps:
+          - task: ManualValidation@0
+            timeoutInMinutes: 60 # task times out in 1 hour
+            inputs:
+              notifyUsers: 
+              instructions: "Pausing to allow inspection of failure for 1 hour or until approval is granted."
+              onTimeout: "resume"        
+      - job: terraformDeBootstrap      
+        pool:
+          name: $(Pool)
+        displayName: "Terraform > deBootStrap"
+        dependsOn: waitForValidation
+        variables:
+        - ${{ if eq(parameters.deploymentAction, 'Destroy') }}:
+          - group: vend-global-${{ parameters.Workload }}
+          - group: vend-${{ parameters.Workload }}-${{ parameters.Workload }}
+        steps:
+          - bash: |
+              export DEBIAN_FRONTEND=noninteractive
+              sudo apt-get update
+              sudo apt-get -yq install unzip        
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-installer.TerraformInstaller@1
+            inputs:
+              terraformVersion: "$(tf_version)"
+            displayName: "Install > terraform"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Run > terraform init"
+            inputs:
+              command: "init"
+              backendType: "azurerm"
+              workingDirectory: "$(tf_input)"
+              backendServiceArm: "$(SERVICE_CONNECTION)"
+              backendAzureRmResourceGroupName: "$(resourcegroup)"
+              backendAzureRmResourceGroupLocation: "$(location)"
+              backendAzureRmStorageAccountName: "$(storageaccount)"
+              backendAzureRmContainerName: "${{ parameters.Workload }}"
+              backendAzureRmKey: "${{ parameters.Workload }}.terraform.tfstate"
+              allowTelemetryCollection: false
+          # Debootstrap only used where the platform depends on itself for state storage  
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            condition: succeeded()          
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend config for debootstrap"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Run > terraform init"
+            condition: succeeded()          
+            inputs:
+              command: "init"
+              backendType: "local"
+              commandOptions: "-migrate-state -force-copy"
+              workingDirectory: "$(tf_input)"
+              backendServiceArm: "$(SERVICE_CONNECTION)"
+              allowTelemetryCollection: false
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(System.DefaultWorkingDirectory)/terraform.tfstate
+              artifactName: 'statebackup'
+            displayName: "Archive > State"
+            condition: succeeded()
+      - job: terraformDestroy
+        pool:
+          vmImage: "ubuntu-latest"
+        displayName: "Terraform > deBootStrap"
+        dependsOn: terraformDeBootstrap
+        steps:
+          - bash: |
+              sudo mv ./backend.tf ./backend.tf.azure
+            workingDirectory: $(tf_input)
+            displayName: "Setup > Remove Backend"
+          - task: DownloadPipelineArtifact@2
+            inputs:
+              buildType: 'current'
+              artifactName: 'statebackup'
+              targetPath: '$(tf_input)'       
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            condition: succeeded()
+            inputs:
+              command: "init"
+              workingDirectory: $(tf_input)
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              backendType: "local"
+              ensureBackend: false
+            displayName: "Run > terraform init (local bootstrap)"
+          - task: JasonBJohnson.azure-pipelines-tasks-terraform.azure-pipelines-tasks-terraform-cli.TerraformCLI@1
+            displayName: "Destroying resources"
+            condition: succeeded()
+            inputs:
+              command: "destroy"
+              runAzLogin: "${TF_VAR_BOOTSTRAP}"
+              workingDirectory: '$(tf_input)'
+              environmentServiceName: "$(SERVICE_CONNECTION)"
+              commandOptions: "-var ADO_PAT=$(System.AccessToken)  -var-file vars-global.tfvars -var-file vars-${{ parameters.Workload }}.tfvars"
